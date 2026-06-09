@@ -1,0 +1,485 @@
+; ROMDUMP.MAC - Write Husky Hunter ROM contents to files
+; Nicola Cowie 2026-06-08
+;
+; Build: M80 ROMDUMP,ROMDUMP=ROMDUMP
+;        L80 ROMDUMP,ROMDUMP/N/E
+;
+	.Z80
+	ASEG
+	org	0100h
+;
+; DEMOS Memory locations
+;
+BDOS	equ	00005h
+DEFFCB	equ	0005Ch
+DEFDMA	equ	00080h
+COMRAM	equ	0C000h
+CURPAGE	equ	0F7C6h
+ROMPAGE	equ	0FDD6h
+;
+IOPAGE	equ	0E0h		; Memory page I/O address
+;
+; BDOS Functions
+;
+ConIn	equ	001h
+ConOut	equ	002h
+PrintStr	equ	009h
+CloseFile	equ	010h
+SearchFile	equ	011h
+DeleteFile	equ	013h
+WriteFile	equ	015h
+CreateFile	equ	016h
+SetDMA	equ	001Ah
+;
+; ASCII Chars
+;
+BELL	equ	07h
+TAB	equ	09h
+CR	equ	0Dh
+LF	equ	0Ah
+;
+;
+;***************************************
+; Check Husky Hunter DEMOS Environment
+;***************************************
+;
+Start:	ld	a,(0028h)	; Check RST 28h. Must be 0E9h jp (hl)
+	cp	0E9h
+	
+	jr	nz,OS_ERR
+;;;	jr	OS_OK
+;
+	ld	a,(0D700h)	; Check D700h jump (Must be 0C3h)
+	cp	0C3h		; JP op code
+	jr	nz,OS_ERR
+;
+; Verify target address is 0E000h
+;
+	ld	hl,(0D701h)
+	ld	de,0E000h
+	or	a		; Ensure carry is clear
+	sbc	hl,de
+	jr	z,OS_OK
+;
+OS_ERR:	call	OSERR1
+	db	"Error - Husky Hunter not detected!",CR,LF,'$'
+OSERR1:	pop	de
+	ld	c,PrintStr
+	call	BDOS
+	jp	EXIT
+;
+;
+;***************************************
+; Main Loop to read table & dump EPROMS
+;***************************************
+;
+OS_OK:	ld	(STKSAV),sp	; Save current system stack
+	ld	sp,0D000h	; Set our stack into Common RAM
+;
+	call	OS_OK1
+	db	"Husky Hunter ROM Dump v0.5",CR,LF
+	db	"by Nicola Cowie 2026-06-09",CR,LF,'$'
+OS_OK1:	pop	de
+	ld	c,PrintStr
+	call	BDOS
+;
+	ld	hl,PAGEDT	; Point to paging code source
+	ld	de,COMRAM	; Point to where we want the code
+	ld	bc,COMEND-COMBUF ; Total length of phase block
+	ldir
+;
+;***************************************
+; EPROM layout Detection
+;***************************************
+;
+	; Read Page 0, 8000h-80FFh into our local RAM buffer
+	ld	a,0		; Target Page 0
+	ld	hl,08000h	; Portal target window
+	call	PAGECD		; Copy 256 bytes into COMBUF
+;	
+	ld	hl,COMRAM	; Copy from COMBUF (0C000h)
+	ld	de,TMPBUF	; Destination temp buffer in RAM
+	ld	bc,00100h	; 256 bytes
+	ldir
+;
+; Read Page 1, 8000h-80FFh into COMBUF
+	ld	a,1		; Target Page 1
+	ld	hl,08000h	; Portal target window
+	call	PAGECD		; Copy 256 bytes into COMBUF
+;
+; Compare the two 256-byte windows using symmetric loop
+	ld	hl,COMRAM	; Page 1 contents are now in COMBUF
+	ld	de,TMPBUF	; Page 0 contents are in TMPBUF
+	ld	b,0		; Loop exactly 256 times via DJNZ
+;	
+COMP_LOOP:
+	ld	a,(hl)		; Fetch byte from current page (ROM)
+	ld	c,a
+	ld	a,(de)		; Fetch byte from Page 0 buffer (RAM)
+	cp	c		; Compare them
+	jr	nz,USE_256	; A mismatch means true paging exists -> Paged Hunter
+;
+	inc	hl
+	inc	de
+	djnz	COMP_LOOP
+;
+; Fall-through: All 256 bytes match identically. It's an early non-paged Hunter.
+	call	PRT_EARLY
+	db	"6 x 27C64 EPROMS Detected.",CR,LF,'$'
+PRT_EARLY:
+	pop	de
+	ld	c,PrintStr
+	call	BDOS
+	
+	ld	ix,ROMTB2	; Point to the 6x27C64 8K step table
+	jr	NXFILE
+
+USE_256:
+	call	PRT_LATE
+	db	"2 x 27C256 EPROMS Detected.",CR,LF,'$'
+PRT_LATE:
+	pop	de
+	ld	c,PrintStr
+	call	BDOS
+
+	ld	ix,ROMTB1	; Point to the 2x27C256 paged table
+;
+;
+;***************************************
+; Process dump file name
+;***************************************
+;
+NXFILE:	ld	a,(ix+0)	; Look at the first byte of the entry
+	cp	0FFh		; Is it the End of Table marker?
+	jp	z,EXIT		; Yes, we are finished!
+;
+;***************************************
+; Print dumping message
+;***************************************
+;
+	push	ix
+	call	OPMSG1
+	db	CR,LF,"Dumping to $"
+OPMSG1:	pop	de
+	ld	c,PrintStr
+	call	BDOS
+;
+	push	ix
+	pop	hl
+;
+	ld	b,8		; Print 8 chars from name
+OPMSG2:	ld	a,(HL)
+	inc	hl
+	cp	' '		; Skip chars lower than SPC
+	jr	c,OPMSG3
+;
+	push	hl
+	push	bc
+	ld	e,a
+	ld	c,ConOut
+	call	BDOS
+	pop	bc
+	pop	hl
+OPMSG3:	djnz	OPMSG2
+;
+	push	hl		; Print the . separator
+	ld	e,'.'
+	ld	c,ConOut
+	call	BDOS
+	pop	hl
+;
+	ld	b,3		; Print 3 chars from extent
+OPMSG4:	ld	a,(HL)
+	inc	hl
+	cp	' '
+	jr	c,OPMSG5
+;
+	push	hl
+	push	bc
+	ld	e,a
+	ld	c,ConOut
+	call	BDOS
+	pop	bc
+	pop	hl
+OPMSG5:	djnz	OPMSG4
+;
+	call	OPCRLF
+	
+	call	CLRFCB		; Clear out the default FCB
+;
+; Copy 11-byte filename directly to DEFFCB+1
+;
+	push	ix		; xfer IX to HL via stack to use LDIR
+	pop	hl
+	ld	de,DEFFCB+1
+	ld	bc,11
+	ldir			; Copy the name string
+;
+	ld	de,11		; Advance our table pointer past name
+	add	ix,de
+;
+; Create the file via CP/M BDOS
+;
+	ld	de,DEFFCB
+	ld	c,CreateFile
+	call	BDOS
+	inc	a
+	jr	nz,NXTBLK	
+;
+;
+	call	CR_ERR
+	db	"ERROR - unable to create dump file!",CR,LF,'$'
+CR_ERR:	pop	de
+	ld	c,PrintStr
+	call	BDOS
+	jp	EXIT
+;
+;***************************************
+; Inner Loop to process paged blocks
+;***************************************
+NXTBLK:	ld	a,(ix+0)	; Look at the next byte
+	cp	0FFh		; Is it the End of Section marker?
+	jr	z,SECTDN	; Yes, close file and get next filename
+;
+; It's a valid page number, get block offset and length
+;
+	ld	l,(ix+1)	; Extract Source Offset Address (Word)
+	ld	h,(ix+2)
+;
+	ld	c,(ix+3)	; Extract Length of chunk (Word)
+	ld	b,(ix+4)
+;
+	push	ix		; Preserve IX pointer
+;
+	call	WRITE_MEMORY_CHUNK
+;
+	pop	ix
+	ld	de,5
+	add	ix,de		; Point IX to next
+;
+	jr	NXTBLK		; Check next section
+;
+;***************************************
+; Finished a section
+;***************************************
+;
+SECTDN:	push	ix		; Save table pointer
+	ld	de,DEFFCB
+	ld	c,CloseFile
+	call	BDOS
+	pop	ix		; Get table pointer
+	inc	ix		; Point to next section
+	jp	NXFILE		; Go check for another file
+;
+;***************************************
+; Exit program cleanly
+;***************************************
+;
+EXIT:	call	EXIT1
+	db	CR,LF,"press a key to exit...$"
+EXIT1:	pop	de
+	ld	c,PrintStr
+	call	BDOS
+;
+	ld	c,ConIn
+	call	BDOS
+;
+	ld	sp,(STKSAV)	; Restore system stack
+	rst	0		; Exit gracefully back to CP/M prompt
+;
+;***************************************
+; Function to Clear Default FCB
+;***************************************
+;
+CLRFCB:	ld	hl,DEFFCB
+	ld	(hl),0		; Set drive byte to 0 (Default drive)
+	ld	d,h
+	ld	e,l
+	inc	de
+	ld	bc,35		; Clear the rest of the 36-byte struct
+	ldir
+	ret
+;
+;***************************************
+; Print CR LF
+;***************************************
+;
+OPCRLF:	ld	e,CR
+	ld	c,ConOut
+	call	BDOS
+;
+	ld	e,LF
+	ld	c,ConOut
+	call	BDOS
+	ret
+;
+;***************************************
+; Function to Stream and Write Blocks
+;***************************************
+;
+WRITE_MEMORY_CHUNK:
+	push	af		; Save target page
+	push	hl		; Save current source pointer
+	push	bc		; Save total length remaining
+;
+	call	PAGECD		; Clean, direct call to Common RAM!
+;
+	ld	hl,COMBUF	; Source buffer address (resolves to Common RAM)
+	ld	de,DEFDMA	; System DMA target location
+	ld	bc,128		; Write first 128 byte sector
+	ldir
+;
+	ld	de,DEFFCB
+	ld	c,WriteFile
+	call	BDOS
+	or	a		; 00h is absolute write success
+	jr	nz,DISK_ERR
+;
+	ld	hl,COMBUF+128	; Source second half buffer in Common RAM
+	ld	de,DEFDMA	; System DMA target location
+	ld	bc,128		; Write second 128 byte sector
+	ldir
+;
+	ld	de,DEFFCB
+	ld	c,WriteFile
+	call	BDOS
+	or	a		; Check for success again
+	jr	nz,DISK_ERR
+;
+	pop	bc
+	push	bc
+	ld	a,b
+	and	03h
+	jr	nz,WMC1
+;
+	ld	e,'.'
+	ld	c,ConOut
+	call	BDOS
+;	
+WMC1:	pop	bc		; Restore remaining counter
+	pop	hl		; Restore source pointer
+	pop	de		; Restore page assignment in DE
+;
+	inc	h		; HL=HL+100h
+;
+	dec	b		; BC=BC-100h
+	ld	a,b
+	or	c		; Evaluation loop bounding test
+	ld	a,d		; Get back page value
+	jr	nz,WRITE_MEMORY_CHUNK
+	ret
+;
+DISK_ERR:
+	pop	hl		; Tidy the stack
+	pop	de
+	pop	af
+;
+	ld	de,DEFFCB	; Point to active File Control Block
+	ld	c,CloseFile	; Safe recovery directory synchronization
+	call	BDOS
+;
+	call	DK_ERR
+	db	CR,LF,"ERROR - Destination drive full or write failure!",CR,LF,'$'
+DK_ERR:	pop	de
+	ld	c,PrintStr
+	call	BDOS
+	jp	EXIT
+;
+;***************************************
+; Paging Code to run in Common RAM
+;***************************************
+;
+PAGEDT:
+	.phase	COMRAM
+;
+COMLEN	equ	256		; Size of buffer
+COMBUF:	ds	COMLEN
+;
+;***************************************
+; Copy data from paged memory
+;
+;  A = Page to copy from
+; HL = Offset in page to copy
+;***************************************
+PAGECD:	ld	e,a
+	ld	a,(CURPAGE)	; Get current page
+	push	af		; Save it
+	ld	(ROMPAGE),a	; And again
+	ld	a,e		
+	ld	(CURPAGE),a	; Set new page
+	out	(IOPAGE),a
+;
+	ld	de,COMBUF	; Local buffer in common RAM
+	ld	bc,COMLEN	; Size of buffer
+	ldir			; Copy data
+;
+	pop	af		; Get back old page
+	ld	(CURPAGE),a	; Restore old page
+	out	(IOPAGE),a
+;
+	ret
+;	
+COMEND:
+	.dephase
+;
+;
+;***************************************
+; Table for 2x27C256 roms (2x32Kb files)
+;***************************************
+ROMTB1:	db	"ROMDUMP0BIN"	; Filename
+	db	0		; Page
+	dw	00000h,08000h	; Offset, Length
+	db	0ffh		; End of Section
+;
+	db	"ROMDUMP1BIN"	; Filename
+	db	0		; Page
+	dw	08000h,04000h	; Offset, Length
+	db	1		; Page
+	dw	08000h,04000h	; Offset, Length
+	db	0ffh		; End of section
+;
+	db	0ffh		; End of Table
+;
+;***************************************
+; Table for 6x27C64 roms (6x8KB files)
+;***************************************
+ROMTB2:	db	"ROMDUMP0BIN"	; Filename for EPROM 1
+	db	0		; Page
+	dw	00000h,02000h	; Offset, Length (8KB)
+	db	0ffh		; End of Section
+;
+	db	"ROMDUMP1BIN"	; Filename for EPROM 2
+	db	0		; Page
+	dw	02000h,02000h	; Offset, Length (8KB)
+	db	0ffh		; End of Section
+;
+	db	"ROMDUMP2BIN"	; Filename for EPROM 3
+	db	0		; Page
+	dw	04000h,02000h	; Offset, Length (8KB)
+	db	0ffh		; End of Section
+;
+	db	"ROMDUMP3BIN"	; Filename for EPROM 4
+	db	0		; Page
+	dw	06000h,02000h	; Offset, Length (8KB)
+	db	0ffh		; End of Section
+;
+	db	"ROMDUMP4BIN"	; Filename for EPROM 5
+	db	0		; Page
+	dw	08000h,02000h	; Offset, Length (8KB)
+	db	0ffh		; End of Section
+;
+	db	"ROMDUMP5BIN"	; Filename for EPROM 6
+	db	0		; Page
+	dw	0A000h,02000h	; Offset, Length (8KB)
+	db	0ffh		; End of Section
+;
+	db	0ffh		; End of Table Marker
+;
+;***************************************
+; RAM Allocations
+;***************************************
+STKSAV:	dw	0		; Save location for system Stack
+TMPBUF:	ds	256		; Temporary storage array for detection code
+;
+	end	Start
+
